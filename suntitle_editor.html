@@ -1,0 +1,403 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+   <meta charset="UTF-8">
+   <meta name="viewport" content="width=device-width, initial-scale=1.0">
+   <title>Subtitle Editor</title>
+   <meta name="apple-mobile-web-app-capable" content="yes">
+   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+   <link rel="apple-touch-icon" href="https://placehold.co/192x192/000000/FFFFFF?text=SE">
+   <link rel="manifest" href="manifest.json">
+   <script src="https://cdn.tailwindcss.com"></script>
+   <style>
+       @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap');
+       body {
+           font-family: 'Inter', sans-serif;
+           background-color: #f3f4f6;
+       }
+       .container {
+           max-width: 768px;
+           margin: auto;
+       }
+       .loading-overlay {
+           position: fixed;
+           top: 0;
+           left: 0;
+           width: 100%;
+           height: 100%;
+           background-color: rgba(255, 255, 255, 0.8);
+           display: flex;
+           justify-content: center;
+           align-items: center;
+           z-index: 1000;
+       }
+       .loader {
+           border: 4px solid #f3f3f3;
+           border-top: 4px solid #3b82f6;
+           border-radius: 50%;
+           width: 40px;
+           height: 40px;
+           animation: spin 1s linear infinite;
+       }
+       @keyframes spin {
+           0% { transform: rotate(0deg); }
+           100% { transform: rotate(360deg); }
+       }
+       .subtitle-item {
+           display: grid;
+           grid-template-columns: 1fr 1fr 4fr 0.5fr;
+           gap: 0.5rem;
+           align-items: center;
+           padding: 0.75rem;
+           border-bottom: 1px solid #e5e7eb;
+       }
+       .subtitle-item:last-child {
+           border-bottom: none;
+       }
+       @media (max-width: 640px) {
+           .subtitle-item {
+               grid-template-columns: 1fr;
+               gap: 0.75rem;
+           }
+       }
+       .styled-input {
+           border: 1px solid #d1d5db;
+           padding: 0.5rem;
+           border-radius: 0.5rem;
+           font-size: 0.875rem;
+       }
+   </style>
+</head>
+<body class="bg-gray-100 min-h-screen">
+
+   <div id="loading-overlay" class="loading-overlay">
+       <div class="loader"></div>
+   </div>
+
+   <div class="container p-4">
+       <header class="bg-white rounded-lg shadow-md p-4 mb-4 flex justify-between items-center flex-wrap">
+           <h1 class="text-2xl font-bold text-gray-800">Subtitle Editor</h1>
+           <div class="mt-2 sm:mt-0 flex items-center space-x-2">
+               <p id="userIdDisplay" class="text-sm text-gray-500 hidden"></p>
+               <button id="addNewBtn" class="bg-blue-500 text-white px-3 py-1 rounded-full hover:bg-blue-600 transition-colors">
+                   Add New
+               </button>
+               <label for="importFile" class="bg-green-500 text-white px-3 py-1 rounded-full cursor-pointer hover:bg-green-600 transition-colors">
+                   Import
+               </label>
+               <input type="file" id="importFile" accept=".srt" class="hidden">
+               <button id="exportBtn" class="bg-yellow-500 text-white px-3 py-1 rounded-full hover:bg-yellow-600 transition-colors">
+                   Export
+               </button>
+           </div>
+       </header>
+
+       <div id="subtitleList" class="bg-white rounded-lg shadow-md overflow-hidden">
+           <!-- Subtitle items will be rendered here -->
+       </div>
+
+       <div id="messageBox" class="fixed top-1/2 left-1/2 -translate-x-1/2 -translate-y-1/2 bg-white p-6 rounded-lg shadow-lg z-50 transform scale-0 transition-transform duration-300">
+           <p id="messageText" class="text-center font-medium"></p>
+           <button id="messageClose" class="mt-4 w-full bg-blue-500 text-white py-2 rounded-md hover:bg-blue-600">OK</button>
+       </div>
+       
+   </div>
+
+   <!-- Firebase SDKs -->
+   <script type="module">
+       import { initializeApp } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-app.js";
+       import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-auth.js";
+       import { getFirestore, doc, collection, onSnapshot, updateDoc, addDoc, deleteDoc, getDocs, query, orderBy, setLogLevel } from "https://www.gstatic.com/firebasejs/11.6.1/firebase-firestore.js";
+
+       // Global variables for Firebase configuration
+       const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+       const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+       const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+
+       // Register the service worker for PWA functionality
+       if ('serviceWorker' in navigator) {
+           window.addEventListener('load', () => {
+               navigator.serviceWorker.register('service-worker.js').then(registration => {
+                   console.log('Service Worker registered with scope:', registration.scope);
+               }).catch(err => {
+                   console.log('Service Worker registration failed:', err);
+               });
+           });
+       }
+
+       // UI Elements
+       const loadingOverlay = document.getElementById('loading-overlay');
+       const subtitleList = document.getElementById('subtitleList');
+       const addNewBtn = document.getElementById('addNewBtn');
+       const importFile = document.getElementById('importFile');
+       const exportBtn = document.getElementById('exportBtn');
+       const messageBox = document.getElementById('messageBox');
+       const messageText = document.getElementById('messageText');
+       const messageCloseBtn = document.getElementById('messageClose');
+       const userIdDisplay = document.getElementById('userIdDisplay');
+
+       // Show a simple message box instead of alert()
+       function showMessageBox(message) {
+           messageText.textContent = message;
+           messageBox.style.transform = 'scale(1)';
+       }
+
+       // Parse time string "00:00:00,000" to milliseconds
+       function parseTime(timeStr) {
+           const [h, m, s] = timeStr.split(':');
+           const [sec, ms] = s.split(',');
+           return (parseInt(h) * 3600 + parseInt(m) * 60 + parseInt(sec)) * 1000 + parseInt(ms);
+       }
+
+       // Format milliseconds to "00:00:00,000"
+       function formatTime(milliseconds) {
+           const date = new Date(milliseconds);
+           const h = String(date.getUTCHours()).padStart(2, '0');
+           const m = String(date.getUTCMinutes()).padStart(2, '0');
+           const s = String(date.getUTCSeconds()).padStart(2, '0');
+           const ms = String(date.getUTCMilliseconds()).padStart(3, '0');
+           return `${h}:${m}:${s},${ms}`;
+       }
+
+       // Parse .srt file content
+       function parseSrt(content) {
+           const subtitles = [];
+           const lines = content.trim().split('\n\n');
+           lines.forEach(line => {
+               const parts = line.split('\n');
+               if (parts.length >= 3) {
+                   const id = parts[0];
+                   const time = parts[1];
+                   const text = parts.slice(2).join('\n');
+                   const [start, end] = time.split(' --> ').map(t => t.trim());
+                   subtitles.push({
+                       start: parseTime(start),
+                       end: parseTime(end),
+                       text: text
+                   });
+               }
+           });
+           return subtitles;
+       }
+
+       // Generate .srt file content
+       function generateSrt(subtitles) {
+           return subtitles.map((sub, index) => {
+               const startTime = formatTime(sub.start);
+               const endTime = formatTime(sub.end);
+               return `${index + 1}\n${startTime} --> ${endTime}\n${sub.text}`;
+           }).join('\n\n');
+       }
+
+       let db, auth, userId;
+       let subtitlesCollection;
+
+       function renderSubtitles(subtitles) {
+           subtitleList.innerHTML = '';
+           subtitles.forEach(sub => {
+               const subItem = document.createElement('div');
+               subItem.className = 'subtitle-item';
+               subItem.dataset.id = sub.id;
+
+               const startInput = document.createElement('input');
+               startInput.type = 'text';
+               startInput.className = 'styled-input';
+               startInput.value = formatTime(sub.start);
+               startInput.addEventListener('change', (e) => updateSubtitle(sub.id, { start: parseTime(e.target.value) }));
+
+               const endInput = document.createElement('input');
+               endInput.type = 'text';
+               endInput.className = 'styled-input';
+               endInput.value = formatTime(sub.end);
+               endInput.addEventListener('change', (e) => updateSubtitle(sub.id, { end: parseTime(e.target.value) }));
+
+               const textInput = document.createElement('textarea');
+               textInput.className = 'styled-input resize-none w-full';
+               textInput.rows = 2;
+               textInput.value = sub.text;
+               textInput.addEventListener('change', (e) => updateSubtitle(sub.id, { text: e.target.value }));
+
+               const deleteBtn = document.createElement('button');
+               deleteBtn.textContent = '×';
+               deleteBtn.className = 'bg-red-500 text-white rounded-full h-8 w-8 hover:bg-red-600 transition-colors font-bold text-lg';
+               deleteBtn.addEventListener('click', () => deleteSubtitle(sub.id));
+
+               subItem.append(startInput, endInput, textInput, deleteBtn);
+               subtitleList.appendChild(subItem);
+           });
+       }
+
+       async function addNewSubtitle() {
+           if (!subtitlesCollection) {
+               showMessageBox("Database not ready yet. Please try again.");
+               return;
+           }
+           try {
+               const lastSubtitleSnapshot = await getDocs(query(subtitlesCollection, orderBy('start', 'desc')));
+               const lastSubtitle = lastSubtitleSnapshot.docs[0]?.data();
+               const newStartTime = lastSubtitle ? lastSubtitle.end + 500 : 0;
+               const newEndTime = newStartTime + 2000;
+               await addDoc(subtitlesCollection, {
+                   start: newStartTime,
+                   end: newEndTime,
+                   text: 'New subtitle',
+                   timestamp: new Date().getTime()
+               });
+           } catch (e) {
+               console.error("Error adding new document: ", e);
+               showMessageBox("Failed to add new subtitle.");
+           }
+       }
+
+       async function updateSubtitle(id, data) {
+           if (!subtitlesCollection) return;
+           try {
+               await updateDoc(doc(subtitlesCollection, id), data);
+           } catch (e) {
+               console.error("Error updating document: ", e);
+               showMessageBox("Failed to update subtitle.");
+           }
+       }
+
+       async function deleteSubtitle(id) {
+           if (!subtitlesCollection) return;
+           try {
+               await deleteDoc(doc(subtitlesCollection, id));
+           } catch (e) {
+               console.error("Error deleting document: ", e);
+               showMessageBox("Failed to delete subtitle.");
+           }
+       }
+
+       async function saveSubtitles(subsArray) {
+           if (!subtitlesCollection) {
+               showMessageBox("Database not ready.");
+               return;
+           }
+           try {
+               // Clear existing data
+               const existingDocs = await getDocs(subtitlesCollection);
+               const batch = getFirestore().batch();
+               existingDocs.forEach(d => batch.delete(d.ref));
+               await batch.commit();
+
+               // Add new data
+               for (const sub of subsArray) {
+                   await addDoc(subtitlesCollection, sub);
+               }
+               showMessageBox("Subtitles imported successfully!");
+           } catch (e) {
+               console.error("Error importing subtitles: ", e);
+               showMessageBox("Failed to import subtitles.");
+           }
+       }
+
+       // Event Listeners
+       addNewBtn.addEventListener('click', addNewSubtitle);
+       messageCloseBtn.addEventListener('click', () => {
+           messageBox.style.transform = 'scale(0)';
+       });
+
+       importFile.addEventListener('change', (e) => {
+           const file = e.target.files[0];
+           if (!file) return;
+
+           const reader = new FileReader();
+           reader.onload = async (e) => {
+               const content = e.target.result;
+               const subtitles = parseSrt(content);
+               // Save to Firestore
+               try {
+                   const existingDocs = await getDocs(subtitlesCollection);
+                   const docRefsToDelete = existingDocs.docs.map(d => doc(subtitlesCollection, d.id));
+                   
+                   for (const docRef of docRefsToDelete) {
+                       await deleteDoc(docRef);
+                   }
+                   
+                   for (const sub of subtitles) {
+                       await addDoc(subtitlesCollection, sub);
+                   }
+                   showMessageBox('Subtitles imported successfully!');
+               } catch (error) {
+                   console.error('Error importing subtitles: ', error);
+                   showMessageBox('Failed to import subtitles.');
+               }
+           };
+           reader.readAsText(file);
+       });
+
+       exportBtn.addEventListener('click', async () => {
+           if (!subtitlesCollection) {
+               showMessageBox("Database not ready.");
+               return;
+           }
+           try {
+               const querySnapshot = await getDocs(query(subtitlesCollection, orderBy('start')));
+               const subtitles = [];
+               querySnapshot.forEach(doc => {
+                   subtitles.push(doc.data());
+               });
+
+               const srtContent = generateSrt(subtitles);
+               const blob = new Blob([srtContent], { type: 'text/plain;charset=utf-8;' });
+               const link = document.createElement('a');
+               link.href = URL.createObjectURL(blob);
+               link.download = 'subtitles.srt';
+               document.body.appendChild(link);
+               link.click();
+               document.body.removeChild(link);
+           } catch (e) {
+               console.error("Error exporting subtitles: ", e);
+               showMessageBox("Failed to export subtitles.");
+           }
+       });
+
+       // Firebase Initialization and Auth
+       setLogLevel('debug');
+       const app = initializeApp(firebaseConfig);
+       db = getFirestore(app);
+       auth = getAuth(app);
+
+       onAuthStateChanged(auth, async (user) => {
+           if (user) {
+               userId = user.uid;
+               userIdDisplay.textContent = `User ID: ${userId}`;
+               userIdDisplay.classList.remove('hidden');
+               subtitlesCollection = collection(db, `artifacts/${appId}/users/${userId}/subtitles`);
+
+               // Set up real-time listener
+               onSnapshot(query(subtitlesCollection, orderBy('start')), (snapshot) => {
+                   loadingOverlay.style.display = 'none';
+                   const subtitles = [];
+                   snapshot.forEach(doc => {
+                       subtitles.push({ id: doc.id, ...doc.data() });
+                   });
+                   renderSubtitles(subtitles);
+               }, (error) => {
+                   console.error("Error listening to Firestore: ", error);
+                   loadingOverlay.style.display = 'none';
+                   showMessageBox("Failed to load subtitles. Please check your connection.");
+               });
+           } else {
+               try {
+                   if (initialAuthToken) {
+                       await signInWithCustomToken(auth, initialAuthToken);
+                   } else {
+                       await signInAnonymously(auth);
+                   }
+               } catch (error) {
+                   console.error("Firebase Auth Error: ", error);
+                   loadingOverlay.style.display = 'none';
+                   showMessageBox("Authentication failed. Please check the console for details.");
+               }
+           }
+       });
+
+       // Make sure the message box starts hidden
+       messageBox.style.display = 'block';
+       messageBox.style.transform = 'scale(0)';
+
+   </script>
+</body>
+</html>
